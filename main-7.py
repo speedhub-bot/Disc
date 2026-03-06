@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 import time
 import random
 import re
@@ -13,8 +13,8 @@ from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import asyncio
-import discord
-from discord.ext import commands
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ConversationHandler, ContextTypes, filters, ApplicationBuilder
 from dotenv import load_dotenv
 
 from selenium import webdriver
@@ -35,25 +35,14 @@ print("Loading environment variables...")
 load_dotenv()
 
 # Get token and owner ID from environment variables
-# dotenv will strip quotes around values, but some editors add them accidentally.
-token = os.getenv('d7c3f8b1ee4df30dfc39c863993dab15a6658459a723f1b31a2b208a1f60a56a')
-owner_id = os.getenv('1189156765007360042')
-
-print(f"DISCORD_TOKEN found: {'Yes' if token else 'No'}")
-print(f"BOT_OWNER_ID found: {'Yes' if owner_id else 'No'}")
-
-if not token:
-    raise ValueError("No DISCORD_TOKEN found in .env file")
-if not owner_id:
-    raise ValueError("No BOT_OWNER_ID found in .env file")
-
-# strip surrounding whitespace/quotes just in case someone put them in the .env
-owner_id = owner_id.strip().strip('"').strip("'")
+token = os.getenv('TELEGRAM_TOKEN', 'd7c3f8b1ee4df30dfc39c863993dab15a6658459a723f1b31a2b208a1f60a56a')
+raw_owner_id = os.getenv('BOT_OWNER_ID', '1189156765007360042')
 
 try:
-    owner_id = int(owner_id)
-except ValueError:
-    raise ValueError("BOT_OWNER_ID must be a valid integer (check for stray quotes or spaces)")
+    owner_id = int(str(raw_owner_id).strip().strip('"').strip("'"))
+except (ValueError, TypeError):
+    print(f"WARNING: Invalid BOT_OWNER_ID '{raw_owner_id}', using default 0")
+    owner_id = 0
 
 print(f"Resolved owner ID: {owner_id}")
 
@@ -132,12 +121,6 @@ class SimpleSignal:
             except Exception as e:
                 print(f"Error in signal handler: {e}")
 
-class ScraperWorker:
-    def __init__(self, account_email, account_password, headless=False, proxy=None, mobile=False):
-        self.account_email = account_email
-        self.account_password = account_password
-        self.headless = headless
-        self.proxy = proxy
         self.mobile = mobile
         self.first_name = "Not Available"
         self.last_name = "Not Available"
@@ -3248,7 +3231,21 @@ class ScraperWorker:
             self.log_signal.emit("[BOT] Waiting 5 seconds before closing browser due to error...")
             time.sleep(5)
 
-BOT_PREFIX = "e "
+
+async def send_telegram_msg(update: Update, context: ContextTypes.DEFAULT_TYPE, title: str, description: str, color_emoji: str = "🔹"):
+    """Sends a formatted message to simulate Discord Embeds."""
+    text = f"<b>{color_emoji} {title}</b>\n\n{description}"
+    chat_id = None
+    if update and update.effective_chat:
+        chat_id = update.effective_chat.id
+    elif context and context.user_data:
+        chat_id = context.user_data.get('chat_id')
+
+    if chat_id:
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=text, parse_mode='HTML')
+        except Exception as e:
+            print(f"Error sending telegram message: {e}")
 
 # In-memory pass store: user_id -> expiry datetime (UTC)
 PASSES_FILE = "passes.json"
@@ -3279,103 +3276,7 @@ def save_passes():
         print(f"Error saving passes: {e}")
 
 ALLOWED_USERS: dict[int, datetime] = load_passes()
-
-# Track which users currently have an active `v change` job running, so that
-# a single user cannot start multiple overlapping sessions that would mix
-# their CAPTCHA / recovery-code prompts.
 ACTIVE_JOBS: set[int] = set()
-
-intents = discord.Intents.default()
-intents.message_content = True
-bot = commands.Bot(command_prefix=BOT_PREFIX, intents=intents, help_command=None)
-
-
-@bot.event
-async def on_ready():
-    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
-    print(f"Emoji Configuration Loaded: Lock={Emojis.LOCK}")
-
-    print("--- Checking Emoji Accessibility ---")
-    for attr_name in dir(Emojis):
-        if attr_name.startswith("__"): continue
-        emoji_str = getattr(Emojis, attr_name)
-        if isinstance(emoji_str, str) and (emoji_str.startswith("<") and emoji_str.endswith(">")):
-            match = re.search(r":(\d+)>", emoji_str)
-            if match:
-                emoji_id = int(match.group(1))
-                found = bot.get_emoji(emoji_id)
-                if not found:
-                    print(f"[WARNING] Emoji '{attr_name}' (ID: {emoji_id}) not found in bot cache. It may not render.")
-                else:
-                    print(f"[OK] Emoji '{attr_name}' found: {found.name} in {found.guild.name}")
-    print("--- Emoji Check Complete ---")
-
-    # show a more descriptive activity when the bot comes online
-    await bot.change_presence(activity=discord.Game(name="Changing Passwords"))
-
-@bot.event
-async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    """Global error handler to prevent console spam from typos."""
-    if isinstance(error, commands.CommandNotFound):
-        return  # Ignore unknown commands (e.g. 'e chnage')
-    if isinstance(error, commands.MissingRequiredArgument):
-        await ctx.reply(f"{Emojis.WARNING} Missing argument: `{error.param.name}`")
-        return
-    if isinstance(error, commands.CheckFailure):
-        return
-    
-    # Log unexpected errors
-    print(f"Ignoring exception in command {ctx.command}: {error}")
-
-@bot.command(name="help")
-async def help_cmd(ctx: commands.Context):
-    """Show commands for the Shadow Pass Changer bot."""
-    prefix = bot.command_prefix
-    if isinstance(prefix, (list, tuple)):
-        prefix = prefix[0] or "e "
-
-    embed = discord.Embed(
-        title=f"{Emojis.LOCK} **Shadow Pass Changer**",
-        description=f"**Secure & Automated Microsoft Recovery**\n\n> **Prefix:** `{prefix}`\n> **System:** `Online` {Emojis.SUCCESS}",
-        color=discord.Color.from_rgb(135, 206, 250),
-    )
-    if bot.user:
-        embed.set_thumbnail(url=bot.user.display_avatar.url)
-
-    embed.add_field(
-        name=f"{Emojis.KEY} **Owner Access**",
-        value=(
-            f"> `{prefix}pass @user <time>`\n"
-            f"> **Grant Access:** `1d`, `1h`, `30m`\n"
-            f"> *Authorize users for temporary access.*"
-        ),
-        inline=False,
-    )
-
-    embed.add_field(
-        name=f"{Emojis.LOADING} **Start Recovery**",
-        value=(
-            f"> `{prefix}change`\n"
-            f"> **Initiate Process**\n"
-            f"> *Begins the automated recovery workflow.*"
-        ),
-        inline=False,
-    )
-
-    embed.add_field(
-        name=f"{Emojis.CHART} **Workflow Steps**",
-        value=(
-            f"{Emojis.NUM1} **Secure Entry**\nEnter credentials in DMs.\n\n"
-            f"{Emojis.NUM2} **Automation**\nBot processes the account.\n\n"
-            f"{Emojis.NUM3} **Verification**\nSolve CAPTCHA & Email Code."
-        ),
-        inline=False,
-    )
-
-    embed.set_footer(text="Shadow Pass Changer • Authorized Personnel Only")
-
-    await ctx.reply(embed=embed)
-
 
 def _parse_duration(spec: str) -> timedelta | None:
     """Parse a simple duration string like '1d', '1h', '30m'."""
@@ -3393,642 +3294,402 @@ def _parse_duration(spec: str) -> timedelta | None:
         return timedelta(minutes=num)
     return None
 
+async def is_owner(update: Update):
+    return update.effective_user.id == owner_id
 
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show commands for the Shadow Pass Changer bot."""
+    description = (
+        f"<b>Secure & Automated Microsoft Recovery</b>\n\n"
+        f"> <b>System:</b> <code>Online</code> {Emojis.SUCCESS}\n\n"
+        f"<b>{Emojis.KEY} Owner Access</b>\n"
+        f"> <code>/pass &lt;user_id&gt; &lt;time&gt;</code>\n"
+        f"> <b>Grant Access:</b> <code>1d</code>, <code>1h</code>, <code>30m</code>\n"
+        f"> <i>Authorize users for temporary access.</i>\n\n"
+        f"<b>{Emojis.LOADING} Start Recovery</b>\n"
+        f"> <code>/change</code>\n"
+        f"> <b>Initiate Process</b>\n"
+        f"> <i>Begins the automated recovery workflow.</i>\n\n"
+        f"<b>{Emojis.CHART} Workflow Steps</b>\n"
+        f"{Emojis.NUM1} <b>Secure Entry</b>\nEnter credentials in DMs.\n"
+        f"{Emojis.NUM2} <b>Automation</b>\nBot processes the account.\n"
+        f"{Emojis.NUM3} <b>Verification</b>\nSolve CAPTCHA & Email Code.\n\n"
+        f"<i>Shadow Pass Changer • Authorized Personnel Only</i>"
+    )
+    await send_telegram_msg(update, context, f"{Emojis.LOCK} Shadow Pass Changer", description)
 
-# helper check for owner commands (no diagnostics shown to users)
-async def _ensure_owner(ctx: commands.Context):
-    if ctx.author.id != owner_id:
-        raise commands.CheckFailure("Only the bot owner can use this command.")
-    return True
-
-@bot.command(name="headless")
-@commands.check(_ensure_owner)
-async def headless_cmd(ctx: commands.Context, state: str):
-    """Toggle headless mode: e headless on/off"""
-
-    state = state.lower()
+async def headless_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    if not context.args:
+        await update.message.reply_text("Usage: /headless on/off")
+        return
+    state = context.args[0].lower()
     if state in ["on", "true", "enable", "yes"]:
         CONFIG["headless"] = True
         save_config()
-        await ctx.reply("Headless mode ENABLED (Browser UI hidden).")
+        await update.message.reply_text("Headless mode ENABLED (Browser UI hidden).")
     elif state in ["off", "false", "disable", "no"]:
         CONFIG["headless"] = False
         save_config()
-        await ctx.reply("Headless mode DISABLED (Browser UI visible).")
+        await update.message.reply_text("Headless mode DISABLED (Browser UI visible).")
     else:
-        await ctx.reply("Usage: `e headless on` or `e headless off`")
+        await update.message.reply_text("Usage: /headless on or /headless off")
 
-@bot.command(name="mobile")
-@commands.check(_ensure_owner)
-async def mobile_cmd(ctx: commands.Context, state: str):
-    """Toggle mobile emulation mode: e mobile on/off"""
-
-    state = state.lower()
+async def mobile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    if not context.args:
+        await update.message.reply_text("Usage: /mobile on/off")
+        return
+    state = context.args[0].lower()
     if state in ["on", "true", "enable", "yes"]:
         CONFIG["mobile"] = True
         save_config()
-        await ctx.reply("Mobile emulation ENABLED (Next run will simulate a phone).")
+        await update.message.reply_text("Mobile emulation ENABLED (Next run will simulate a phone).")
     elif state in ["off", "false", "disable", "no"]:
         CONFIG["mobile"] = False
         save_config()
-        await ctx.reply("Mobile emulation DISABLED (Desktop mode).")
+        await update.message.reply_text("Mobile emulation DISABLED (Desktop mode).")
     else:
-        await ctx.reply("Usage: `e mobile on` or `e mobile off`")
+        await update.message.reply_text("Usage: /mobile on or /mobile off")
 
-@bot.command(name="pass")
-@commands.check(_ensure_owner)
-async def pass_cmd(ctx: commands.Context, member: discord.Member, duration: str):
-    """Grant temporary access to use the bot: e pass @user 1d/1h/30m"""
-    # the decorator already enforces owner permission; any failure will send an informative message
+async def pass_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    if len(context.args) < 2:
+        await update.message.reply_text("Usage: /pass <user_id> <duration> (e.g. /pass 123456789 1d)")
+        return
+
+    try:
+        user_id_to_pass = int(context.args[0])
+        duration = context.args[1]
+    except ValueError:
+        await update.message.reply_text("Invalid user ID.")
+        return
 
     td = _parse_duration(duration)
     if not td:
-        return await ctx.reply("Invalid duration. Use formats like 1d, 1h, 30m.")
+        return await update.message.reply_text("Invalid duration. Use formats like 1d, 1h, 30m.")
 
     expires_at = datetime.now(timezone.utc) + td
-    ALLOWED_USERS[member.id] = expires_at
+    ALLOWED_USERS[user_id_to_pass] = expires_at
     save_passes()
 
-    try:
-        embed = discord.Embed(
-            title="Pass Granted",
-            description=(
-                f"{member.mention} can use `e change` until ``{expires_at.isoformat(timespec='minutes')}Z``."
-            ),
-            color=discord.Color.green(),
-        )
-        await ctx.reply(embed=embed)
-    except Exception:
-        await ctx.reply(
-            f"Pass granted to {member.mention} until {expires_at.isoformat(timespec='minutes')}Z."
-        )
+    await update.message.reply_text(f"Pass granted to {user_id_to_pass} until {expires_at.isoformat(timespec='minutes')}Z.")
 
-
-@pass_cmd.error
-async def pass_cmd_error(ctx: commands.Context, error: commands.CommandError):
-    if isinstance(error, commands.MissingPermissions):
-        try:
-            await ctx.reply("You need administrator permissions to use this command.")
-        except discord.HTTPException:
-            await ctx.send(f"{ctx.author.mention} You need administrator permissions to use this command.")
-    else:
-        try:
-            await ctx.reply(f"Error: {error}")
-        except discord.HTTPException:
-            await ctx.send(f"{ctx.author.mention} Error: {error}")
-
-@bot.command(name="addproxy")
-@commands.check(_ensure_owner)
-async def add_proxy_cmd(ctx: commands.Context, proxy: str):
-    """Add a proxy to the configuration."""
+async def add_proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    if not context.args:
+        await update.message.reply_text("Usage: /addproxy <proxy>")
+        return
+    proxy = context.args[0]
     proxies = load_proxies()
     if proxy not in proxies:
         proxies.append(proxy)
         save_proxies(proxies)
-        await ctx.reply(f"✅ Proxy added: `{proxy}`")
+        await update.message.reply_text(f"✅ Proxy added: {proxy}")
     else:
-        await ctx.reply("⚠️ Proxy already exists in config.")
+        await update.message.reply_text("⚠️ Proxy already exists in config.")
 
-@bot.command(name="addemail")
-@commands.check(_ensure_owner)
-async def add_email_cmd(ctx: commands.Context, email: str):
-    """Add a target email to the configuration."""
+async def add_email_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    if not context.args:
+        await update.message.reply_text("Usage: /addemail <email>")
+        return
+    email = context.args[0]
     if email not in CONFIG["target_emails"]:
         CONFIG["target_emails"].append(email)
         save_config()
-        await ctx.reply(f"✅ Target email added: `{email}`")
+        await update.message.reply_text(f"✅ Target email added: {email}")
     else:
-        await ctx.reply("⚠️ Email already exists in config.")
+        await update.message.reply_text("⚠️ Email already exists in config.")
 
-@bot.command(name="listconfig")
-@commands.check(_ensure_owner)
-async def list_config_cmd(ctx: commands.Context):
-    """List current proxies and target emails."""
+async def list_config_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
     proxies = load_proxies()
     emails = CONFIG.get("target_emails", [])
     
-    desc = f"**Proxies ({len(proxies)}):**\n"
+    desc = f"<b>Proxies ({len(proxies)}):</b>\n"
     if proxies:
-        desc += "\n".join([f"`{p}`" for p in proxies[:10]])
+        desc += "\n".join([f"<code>{p}</code>" for p in proxies[:10]])
         if len(proxies) > 10:
             desc += f"\n...and {len(proxies)-10} more."
     else:
         desc += "None"
         
-    desc += f"\n\n**Target Emails ({len(emails)}):**\n"
+    desc += f"\n\n<b>Target Emails ({len(emails)}):</b>\n"
     if emails:
-        desc += "\n".join([f"`{e}`" for e in emails[:10]])
+        desc += "\n".join([f"<code>{e}</code>" for e in emails[:10]])
         if len(emails) > 10:
             desc += f"\n...and {len(emails)-10} more."
     else:
         desc += "None"
         
-    embed = discord.Embed(title="⚙️ Current Configuration", description=desc, color=discord.Color.blue())
-    await ctx.reply(embed=embed)
+    await send_telegram_msg(update, context, "⚙️ Current Configuration", desc)
 
-@bot.command(name="removeproxy")
-@commands.check(_ensure_owner)
-async def remove_proxy_cmd(ctx: commands.Context, proxy: str):
-    """Remove a proxy from the configuration."""
+async def remove_proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    if not context.args:
+        await update.message.reply_text("Usage: /removeproxy <proxy>")
+        return
+    proxy = context.args[0]
     proxies = load_proxies()
     if proxy in proxies:
         proxies.remove(proxy)
         save_proxies(proxies)
-        await ctx.reply(f"✅ Proxy removed: `{proxy}`")
+        await update.message.reply_text(f"✅ Proxy removed: {proxy}")
     else:
-        await ctx.reply("⚠️ Proxy not found in config.")
+        await update.message.reply_text("⚠️ Proxy not found in config.")
 
-@bot.command(name="removeemail")
-@commands.check(_ensure_owner)
-async def remove_email_cmd(ctx: commands.Context, email: str):
-    """Remove a target email from the configuration."""
+async def remove_email_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    if not context.args:
+        await update.message.reply_text("Usage: /removeemail <email>")
+        return
+    email = context.args[0]
     if email in CONFIG["target_emails"]:
         CONFIG["target_emails"].remove(email)
         save_config()
-        await ctx.reply(f"✅ Target email removed: `{email}`")
+        await update.message.reply_text(f"✅ Target email removed: {email}")
     else:
-        await ctx.reply("⚠️ Email not found in config.")
+        await update.message.reply_text("⚠️ Email not found in config.")
 
-@bot.command(name="stats")
-@commands.check(_ensure_owner)
-async def stats_cmd(ctx: commands.Context):
-    """Show bot statistics."""
-    # Calculate uptime
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
     now = datetime.now(timezone.utc)
     uptime = now - start_time
     
-    embed = discord.Embed(title="📊 Bot Statistics", color=discord.Color.blue())
-    embed.add_field(name="⏱️ Uptime", value=str(uptime).split('.')[0], inline=True)
-    embed.add_field(name="📶 Latency", value=f"{round(bot.latency * 1000)}ms", inline=True)
-    embed.add_field(name="🛡️ Servers", value=str(len(bot.guilds)), inline=True)
-    
-    await ctx.reply(embed=embed)
-
-@bot.command(name="change")
-async def change_cmd(ctx: commands.Context):
-    dest = ctx.author if not isinstance(ctx.channel, discord.DMChannel) else ctx
-
-    # Only allow users with a valid pass, except the owner who always has access.
-    now_utc = datetime.now(timezone.utc)
-    expiry = ALLOWED_USERS.get(ctx.author.id)
-    if ctx.author.id != owner_id and (not expiry or expiry <= now_utc):
-        await ctx.reply(
-            "You do not have a valid pass to use this command. "
-            "Ask an admin to run `e pass @you 1d` or similar."
-        )
-        return
-
-    # Prevent a single user from running multiple overlapping sessions which
-    # could cause their CAPTCHA / email-code prompts to get mixed.
-    if ctx.author.id in ACTIVE_JOBS:
-        await ctx.reply(
-            "You already have an active session running. Please wait for it "
-            "to finish before starting another."
-        )
-        return
-
-    # Reload config to get fresh proxies/emails
-    global CONFIG
-    CONFIG = load_config()
-
-    ACTIVE_JOBS.add(ctx.author.id)
-
-    async def send(msg: str):
-        try:
-            await dest.send(msg)
-        except Exception:
-            pass
-
-    async def send_embed(title: str, description: str, color: discord.Color):
-        """Send a simple rich embed status message to the user."""
-        try:
-            embed = discord.Embed(title=title, description=description, color=color)
-            await dest.send(embed=embed)
-        except Exception:
-            # Fallback to plain text if embeds fail
-            await send(f"{title}: {description}")
-
-    await send_embed(
-        f"{Emojis.WARNING} Critical CAPTCHA Instructions",
-        "**READ CAREFULLY BEFORE STARTING!**\n\n"
-        f"{Emojis.SEARCH} **Wait for CAPTCHA:** The bot will send a screenshot.\n"
-        f"{Emojis.EDIT} **Solve Accurately:** Incorrect answers may fail the process.\n"
-        f"{Emojis.CHAT} **Stay in DMs:** Do not close or leave Discord.\n"
-        f"{Emojis.LIGHTNING} **Respond Quickly:** You have limited time per prompt.\n\n"
-        "*Failure to follow these can result in account lockout.*",
-        discord.Color.red(),
+    desc = (
+        f"⏱️ <b>Uptime:</b> {str(uptime).split('.')[0]}\n"
+        f"🛡️ <b>Authorized Users:</b> {len(ALLOWED_USERS)}"
     )
+    await send_telegram_msg(update, context, "📊 Bot Statistics", desc)
 
-    await send_embed(
-        f"{Emojis.LOCK} Credentials Required",
-        f"Please send the account combo in the format:\n`email:password`\n\n{Emojis.TIMER} You have **60 seconds**.",
-        discord.Color.gold()
-    )
-
-    def _check(m: discord.Message) -> bool:
-        return m.author.id == ctx.author.id and isinstance(m.channel, discord.DMChannel)
-
-    try:
-        combo_msg = await bot.wait_for("message", timeout=60.0, check=_check)
-    except asyncio.TimeoutError:
-        # Clear active flag so the user can try again after a timeout.
-        ACTIVE_JOBS.discard(ctx.author.id)
-        await send_embed(f"{Emojis.CLOCK} Timeout", "You took too long to respond. Please start over.", discord.Color.red())
-        return
-
-    combo = combo_msg.content.strip()
-    if ":" not in combo:
-        # Clear active flag on invalid input so the user can immediately retry.
-        ACTIVE_JOBS.discard(ctx.author.id)
-        await send_embed(f"{Emojis.ERROR} Invalid Format", "Please use the format `email:password`.", discord.Color.red())
-        return
-
-    email, password = combo.split(":", 1)
-    email = email.strip()
-    password = password.strip()
-
-    if not email or not password:
-        # Clear active flag on invalid input so the user can immediately retry.
-        ACTIVE_JOBS.discard(ctx.author.id)
-        await send_embed(f"{Emojis.ERROR} Invalid Data", "Email or password cannot be empty.", discord.Color.red())
-        return
-
-    await send_embed(
-        f"{Emojis.EMAIL} Recovery Email Required",
-        f"Please send the **recovery email address** you want to use.\n\n{Emojis.TIMER} You have **60 seconds**.",
-        discord.Color.gold()
-    )
-
-    try:
-        rec_msg = await bot.wait_for("message", timeout=60.0, check=_check)
-    except asyncio.TimeoutError:
-        # Clear active flag so the user can start a new session after timeout.
-        ACTIVE_JOBS.discard(ctx.author.id)
-        await send_embed(f"{Emojis.CLOCK} Timeout", "You took too long to send the recovery email.", discord.Color.red())
-        return
-
-    recovery_email = rec_msg.content.strip()
-
-    await send_embed(
-        f"{Emojis.LOADING} Processing Account",
-        f"{Emojis.SEARCH} Scraping account details and initializing recovery flow...\n"
-        f"{Emojis.HOURGLASS} This process may take several minutes. Please wait.\n\n"
-        "*Do not interact with the browser manually.*",
-        discord.Color.blue(),
-    )
-
-    loop = asyncio.get_running_loop()
-
-    # Single auto-updating status embed that shows the current step and a few
-    # recent important log lines. This avoids DM spam while still giving the
-    # user a live view of what is happening.
-    status_message: discord.Message | None = None
-    current_step: str = "Starting…"
-    current_progress: int = 0
-    status_lines: list[str] = []
-
-    def _get_gradient_color(progress: int) -> discord.Color:
-        """Interpolates color from Purple to Light Blue based on progress %."""
-        # Start: Purple (140, 0, 255) -> End: Light Blue (135, 206, 250)
-        start_rgb = (140, 0, 255)
-        end_rgb = (135, 206, 250)
-        
-        ratio = max(0.0, min(1.0, progress / 100.0))
-        
-        r = int(start_rgb[0] + (end_rgb[0] - start_rgb[0]) * ratio)
-        g = int(start_rgb[1] + (end_rgb[1] - start_rgb[1]) * ratio)
-        b = int(start_rgb[2] + (end_rgb[2] - start_rgb[2]) * ratio)
-        
-        return discord.Color.from_rgb(r, g, b)
-
-    def _build_status_embed() -> discord.Embed:
-        # Create visual progress bar
-        filled = int(current_progress / 100 * 15)
-        bar = "█" * filled + "░" * (15 - filled)
-        desc_lines = [f"**{Emojis.PIN} Current Step:** {current_step}", f"**{Emojis.CHART} Progress:** `{bar}` {current_progress}%"]
-        if status_lines:
-            desc_lines.append("")
-            desc_lines.append(f"**{Emojis.SIREN} Recent Events:**")
-            desc_lines.extend(status_lines[-5:])
-        
-        embed = discord.Embed(
-            title=f"{Emojis.LOADING} Recovery Progress",
-            description="\n".join(desc_lines),
-            color=_get_gradient_color(current_progress),
-        )
-        embed.set_footer(text="Stay patient - automation in progress.")
-        return embed
-
-    async def _refresh_status_message():
-        nonlocal status_message
-        try:
-            embed = _build_status_embed()
-            if status_message is None:
-                status_message = await dest.send(embed=embed)
-            else:
-                await status_message.edit(embed=embed)
-        except Exception:
-            # If updating the status message fails, ignore so the main flow
-            # can continue.
-            pass
-
-    async def _update_status(line: str):
-        nonlocal status_lines
-        # avoid spamming the same status over and over in the embed
-        if status_lines and status_lines[-1] == line:
-            return
-        status_lines.append(line)
-        # Only keep the last few lines so the message does not grow forever.
-        status_lines = status_lines[-10:]
-        await _refresh_status_message()
-
-    async def _update_progress(percent: int, message: str):
-        nonlocal current_step, current_progress
-        current_step = message
-        current_progress = percent
-        await _refresh_status_message()
-
-    async def _log_cb(msg: str):
-        """Forward only important [BOT] logs (errors / stuck states) to the user.
-
-        Normal progress logs stay internal to avoid DM spam.
-        """
-        # dedupe repeated BOT messages that happen in quick succession
-        if hasattr(_log_cb, 'last_msg') and _log_cb.last_msg == msg:
-            return
-        _log_cb.last_msg = msg
-
-        if "[BOT]" not in msg:
-            return
-
-        # Special handling for storage errors to ensure visibility
-        if "storage is full" in msg.lower() or "cant send outlook message" in msg.lower() or "daily limit" in msg.lower():
-            try:
-                await dest.send(f"{ctx.author.mention} 🚨 **CRITICAL ALERT** 🚨")
-            except:
-                pass
-            await send_embed(f"{Emojis.SIREN} CRITICAL OUTLOOK ALERT", f"**{msg}**\n\n> 🛑 **STOP IGNORING THIS!**\n> The account cannot send emails. Recovery may fail.", discord.Color.red())
-
-        # Only surface logs that clearly indicate something went wrong or
-        # that a CAPTCHA was incorrect or the flow appears stuck.
-        lower = msg.lower()
-        important_keywords = [
-            "error",
-            "failed",
-            "captcha appears to be incorrect",
-            "stuck",
-            "problem",
-            "storage is full",
-            "cant send outlook message",
-            "daily limit",
-        ]
-        if any(k in lower for k in important_keywords):
-            await _update_status(msg)
-
-    async def _send_screenshot(name: str, image_bytes: bytes):
-        """Send an error screenshot to the user."""
-        try:
-            file = discord.File(io.BytesIO(image_bytes), filename=f"{name}.png")
-            await send_embed(f"{Emojis.WARNING} Error Screenshot", f"Screenshot taken at: {name}", discord.Color.red())
-            await dest.send(file=file)
-        except Exception:
-            pass
-
-    async def _send_captcha(image_bytes: bytes):
-        """Send CAPTCHA image to the user as a DM attachment.
-
-        For now this is informational only – you still need to solve the
-        CAPTCHA in the browser, but you get a clear screenshot in Discord.
-        """
-        try:
-            file = discord.File(io.BytesIO(image_bytes), filename="captcha.png")
-            await send_embed(
-                f"{Emojis.SEARCH} CAPTCHA Challenge",
-                "**Solve the CAPTCHA in the attached image.**\n\n"
-                "**Steps:**\n"
-                f"{Emojis.EYES} View the image below.\n"
-                f"{Emojis.KEYBOARD} Type the exact characters (case-sensitive).\n"
-                f"{Emojis.CLOCK} Respond within 5 minutes.\n\n"
-                "*Incorrect solves may require restarting.*",
-                discord.Color.green(),
-            )
-            await dest.send(file=file)
-        except Exception:
-            # If sending fails, ignore so the main flow can continue.
-            return
-
-    async def _ask_value(prompt: str, timeout: float) -> str:
-        """Ask the user for a value in DM and wait for a reply."""
-        await send_embed(f"{Emojis.QUESTION} Input Required", prompt, discord.Color.orange())
-        try:
-            msg = await bot.wait_for("message", timeout=timeout, check=_check)
-            return msg.content.strip()
-        except asyncio.TimeoutError:
-            await send_embed(f"{Emojis.CLOCK} Timeout", "Timed out waiting for your reply.", discord.Color.red())
-            return ""
-
-    class ConfirmationView(discord.ui.View):
-        def __init__(self):
-            super().__init__(timeout=600)
-            self.result = None
-
-        @discord.ui.button(label="Link Received", style=discord.ButtonStyle.green, emoji=Emojis.SUCCESS)
-        async def received(self, interaction: discord.Interaction, button: discord.ui.Button):
-            self.result = True
-            try:
-                await interaction.response.send_message(f"{Emojis.SUCCESS} Confirmed. Closing browser...", ephemeral=True)
-            except Exception as e:
-                # discord sometimes returns 503 or other errors when the
-                # gateway is overloaded; ignore and continue.
-                print(f"Warning: failed to send confirmation response: {e}")
-            self.stop()
-
-        @discord.ui.button(label="Link Not Received", style=discord.ButtonStyle.red, emoji=Emojis.ERROR)
-        async def not_received(self, interaction: discord.Interaction, button: discord.ui.Button):
-            self.result = False
-            try:
-                await interaction.response.send_message(f"{Emojis.ERROR} Marked as failed.", ephemeral=True)
-            except Exception as e:
-                print(f"Warning: failed to send failure response: {e}")
-            self.stop()
-
-    def _worker():
-        # Pick a random proxy if available
-        proxies = load_proxies()
-        proxy = random.choice(proxies) if proxies else None
-        
-        worker = ScraperWorker(email, password, headless=CONFIG.get("headless", False), proxy=proxy, mobile=CONFIG.get("mobile", False))
-
-        def _forward_log(message: str):
-            asyncio.run_coroutine_threadsafe(_log_cb(message), loop)
-
-        def _forward_captcha(image_bytes: bytes):
-            asyncio.run_coroutine_threadsafe(_send_captcha(image_bytes), loop)
-
-        def _forward_screenshot(name: str, image_bytes: bytes):
-            asyncio.run_coroutine_threadsafe(_send_screenshot(name, image_bytes), loop)
-
-        def _forward_progress(percent: int, message: str):
-            asyncio.run_coroutine_threadsafe(
-                _update_progress(percent, message),
-                loop,
-            )
-
-        def _solve_captcha_sync(prompt: str) -> str:
-            future = asyncio.run_coroutine_threadsafe(
-                _ask_value(prompt, 300.0), loop
-            )
-            try:
-                return future.result()
-            except Exception:
-                return ""
-
-        def _solve_code_sync(prompt: str) -> str:
-            future = asyncio.run_coroutine_threadsafe(
-                _ask_value(prompt, 600.0), loop
-            )
-            try:
-                return future.result()
-            except Exception:
-                return ""
-
-        def _ask_confirmation_sync() -> bool:
-            async def _ask():
-                view = ConfirmationView()
-                await dest.send("🛑 **Action Required:** Did you receive the password reset link?", view=view)
-                await view.wait()
-                return view.result if view.result is not None else True
-
-            future = asyncio.run_coroutine_threadsafe(_ask(), loop)
-            try:
-                return future.result()
-            except Exception:
-                return True
-
-        worker.log_signal.connect(_forward_log)
-        try:
-            worker.progress_update_signal.connect(_forward_progress)
-        except Exception:
-            # If wiring the progress signal fails, continue without live progress.
-            pass
-
-        try:
-            worker.captcha_image_signal.connect(_forward_captcha)
-        except Exception:
-            pass
-        worker.error_screenshot_signal.connect(_forward_screenshot)
-        
-        # Provide synchronous solvers that talk to the Discord user via DM.
-        worker.captcha_solver = _solve_captcha_sync
-        worker.code_solver = _solve_code_sync
-        worker.confirmation_callback = _ask_confirmation_sync
-        try:
-            worker.run_for_discord(alt_email=recovery_email)
-        finally:
-            worker.close_browser()
-
-    try:
-        await loop.run_in_executor(None, _worker)
-        await send_embed(
-            f"{Emojis.SUCCESS} Recovery Complete",
-            f"{Emojis.PARTY} The automated recovery process has finished.\n\n"
-            "**Next Steps:**\n"
-            f"{Emojis.LINK} Check your email for reset links.\n"
-            f"{Emojis.LOCK} Verify if the password change succeeded.\n"
-            f"{Emojis.PHONE} Contact support if issues persist.\n\n"
-            "*Thank you for using Shadow Pass Changer.*",
-discord.Color.green(),
-        )
-    except Exception as e:
-        # If the bot gets stuck or crashes inside the worker, surface that here.
-        await send_embed(
-            f"{Emojis.ERROR} Recovery Failed",
-            f"{Emojis.BAN} The automation encountered an error and stopped.\n\n"
-            "**Error Details:**\n"
-            f"```{e}```\n\n"
-            "**Suggestions:**\n"
-            f"{Emojis.LOADING} Try again with correct details.\n"
-            f"{Emojis.PHONE} Check account status manually.\n"
-            f"{Emojis.SOS} Contact the bot owner for support.",
-            discord.Color.red(),
-        )
-    finally:
-        # Always clear the active-job flag for this user so they can start a
-        # new session later, even if an error occurred.
-        ACTIVE_JOBS.discard(ctx.author.id)
-
-@bot.command(name="testemojis")
-async def test_emojis_cmd(ctx: commands.Context):
-    """Debug command to check if emojis are rendering correctly."""
-    lines = [
-        f"**Emoji Configuration Check**",
-        f"Lock: {Emojis.LOCK} (Raw: `{Emojis.LOCK}`)",
-        f"Key: {Emojis.KEY} (Raw: `{Emojis.KEY}`)",
-        f"Loading: {Emojis.LOADING} (Raw: `{Emojis.LOADING}`)",
-        f"Success: {Emojis.SUCCESS} (Raw: `{Emojis.SUCCESS}`)",
-        f"Error: {Emojis.ERROR} (Raw: `{Emojis.ERROR}`)",
-    ]
-
-    lines.append("\n**Emoji Access Check:**")
-    
-    if ctx.guild:
-        perms = ctx.channel.permissions_for(ctx.guild.me)
-        if perms.use_external_emojis:
-            lines.append("✅ Bot has 'Use External Emojis' permission.")
-        else:
-            lines.append("❌ Bot MISSING 'Use External Emojis' permission. Enable it in Server Settings -> Roles.")
-
-    # Check if bot can see these emojis
-    for name, emoji_str in [("LOCK", Emojis.LOCK), ("KEY", Emojis.KEY), ("LOADING", Emojis.LOADING), ("NUM1", Emojis.NUM1)]:
-        # Extract ID from string like <a:name:123456>
-        match = re.search(r":(\d+)>", emoji_str)
-        if match:
-            eid = int(match.group(1))
-            found = bot.get_emoji(eid)
-            if found:
-                lines.append(f"✅ Bot can see {name} in server: `{found.guild.name}`")
-            else:
-                lines.append(f"❌ Bot CANNOT see {name} (ID: `{eid}`). Is the bot in the server where this emoji is uploaded?")
-        else:
-            lines.append(f"ℹ️ {name} is not a custom emoji ID.")
-
-    lines.append("\n**Servers the Bot is In:**")
-    for guild in bot.guilds:
-        lines.append(f"• {guild.name}")
-    lines.append("\n*If the server with your emojis is not in this list, you must invite the bot to it.*")
-
-    await ctx.reply("\n".join(lines))
-
-@bot.command(name="sysinfo")
-@commands.check(_ensure_owner)
-async def sysinfo_cmd(ctx: commands.Context):
-    """Debug: Check server environment for Chrome binaries."""
-    lines = [f"**System Info**", f"OS: `{sys.platform}`"]
+async def sysinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_owner(update): return
+    lines = [f"<b>System Info</b>", f"OS: <code>{sys.platform}</code>"]
     
     # Check common binaries in PATH
     binaries = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
     for b in binaries:
         path = shutil.which(b)
-        status = f"`{path}`" if path else "❌ Not found"
+        status = f"<code>{path}</code>" if path else "❌ Not found"
         lines.append(f"which {b}: {status}")
-        
+
     # Check hardcoded paths
     paths = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
     for p in paths:
         status = "✅ Found" if os.path.exists(p) else "❌ Missing"
-        lines.append(f"`{p}`: {status}")
-        
-    await ctx.reply("\n".join(lines))
+        lines.append(f"<code>{p}</code>: {status}")
+
+    await update.message.reply_html("\n".join(lines))
+
+async def test_emojis_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lines = [
+        f"<b>Emoji Configuration Check</b>",
+        f"Lock: {Emojis.LOCK} (Raw: <code>{Emojis.LOCK}</code>)",
+        f"Key: {Emojis.KEY} (Raw: <code>{Emojis.KEY}</code>)",
+        f"Loading: {Emojis.LOADING} (Raw: <code>{Emojis.LOADING}</code>)",
+        f"Success: {Emojis.SUCCESS} (Raw: <code>{Emojis.SUCCESS}</code>)",
+        f"Error: {Emojis.ERROR} (Raw: <code>{Emojis.ERROR}</code>)",
+    ]
+    await update.message.reply_html("\n".join(lines))
+
+
+# Conversation states
+WAITING_FOR_COMBO, WAITING_FOR_RECOVERY = range(2)
+
+# Global map to store futures for interactive steps
+interactive_futures = {}
+
+async def change_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    # Only allow users with a valid pass, except the owner who always has access.
+    now_utc = datetime.now(timezone.utc)
+    expiry = ALLOWED_USERS.get(user.id)
+    if user.id != owner_id and (not expiry or expiry <= now_utc):
+        await update.message.reply_text(
+            "You do not have a valid pass to use this command. "
+            "Ask an admin to run /pass with your ID."
+        )
+        return ConversationHandler.END
+
+    if user.id in ACTIVE_JOBS:
+        await update.message.reply_text(
+            "You already have an active session running. Please wait for it to finish."
+        )
+        return ConversationHandler.END
+
+    # Instruction message
+    instructions = (
+        f"<b>{Emojis.WARNING} Critical CAPTCHA Instructions</b>\n\n"
+        "<b>READ CAREFULLY BEFORE STARTING!</b>\n\n"
+        f"{Emojis.SEARCH} <b>Wait for CAPTCHA:</b> The bot will send a screenshot.\n"
+        f"{Emojis.EDIT} <b>Solve Accurately:</b> Incorrect answers may fail the process.\n"
+        f"{Emojis.CHAT} <b>Stay in DMs:</b> Do not close or leave this chat.\n"
+        f"{Emojis.LIGHTNING} <b>Respond Quickly:</b> You have limited time per prompt.\n\n"
+        "<i>Failure to follow these can result in account lockout.</i>"
+    )
+    await send_telegram_msg(update, context, "Instructions", instructions, "⚠️")
+
+    await send_telegram_msg(update, context, f"{Emojis.LOCK} Credentials Required",
+                            f"Please send the account combo in the format:\n<code>email:password</code>\n\n{Emojis.TIMER} You have <b>60 seconds</b>.", "🔑")
+
+    return WAITING_FOR_COMBO
+
+async def handle_combo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    combo = update.message.text.strip()
+    if ":" not in combo:
+        await update.message.reply_text("Invalid format. Please use <code>email:password</code>.", parse_mode='HTML')
+        return WAITING_FOR_COMBO
+
+    email, password = combo.split(":", 1)
+    context.user_data['email'] = email.strip()
+    context.user_data['password'] = password.strip()
+
+    await send_telegram_msg(update, context, f"{Emojis.EMAIL} Recovery Email Required",
+                            f"Please send the <b>recovery email address</b> you want to use.\n\n{Emojis.TIMER} You have <b>60 seconds</b>.", "📧")
+    return WAITING_FOR_RECOVERY
+
+async def handle_recovery(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    recovery_email = update.message.text.strip()
+    context.user_data['recovery_email'] = recovery_email
+
+    email = context.user_data['email']
+    password = context.user_data['password']
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+    context.user_data['chat_id'] = chat_id # Store for background logs
+
+    ACTIVE_JOBS.add(user_id)
+
+    await send_telegram_msg(update, context, f"{Emojis.LOADING} Processing Account",
+                            f"{Emojis.SEARCH} Scraping account details and initializing recovery flow...\n"
+                            f"{Emojis.HOURGLASS} This process may take several minutes. Please wait.\n\n"
+                            "<i>Do not interact with the browser manually.</i>", "🔹")
+
+    # Start the worker in a separate thread
+    loop = asyncio.get_running_loop()
+
+    def _worker_thread():
+        try:
+            # Pick a random proxy if available
+            proxies = load_proxies()
+            proxy = random.choice(proxies) if proxies else None
+
+            worker = ScraperWorker(email, password, headless=CONFIG.get("headless", False), proxy=proxy, mobile=CONFIG.get("mobile", False))
+
+            def _forward_log(message: str):
+                if "[BOT]" in message:
+                    asyncio.run_coroutine_threadsafe(context.bot.send_message(chat_id=chat_id, text=f"<b>{Emojis.SIREN} {message}</b>", parse_mode='HTML'), loop)
+
+            def _forward_progress(percent: int, message: str):
+                filled = int(percent / 100 * 15)
+                bar = "█" * filled + "░" * (15 - filled)
+                status_text = f"<b>{Emojis.LOADING} Recovery Progress</b>\n\n<b>{Emojis.PIN} Step:</b> {message}\n<b>{Emojis.CHART} Progress:</b> <code>{bar}</code> {percent}%"
+                asyncio.run_coroutine_threadsafe(context.bot.send_message(chat_id=chat_id, text=status_text, parse_mode='HTML'), loop)
+
+            def _forward_captcha(image_bytes: bytes):
+                caption = (
+                    f"<b>{Emojis.SEARCH} CAPTCHA Challenge</b>\n\n"
+                    "<b>Steps:</b>\n"
+                    f"{Emojis.EYES} View the image below.\n"
+                    f"{Emojis.KEYBOARD} Type the exact characters (case-sensitive).\n"
+                    f"{Emojis.CLOCK} Respond within 5 minutes."
+                )
+                asyncio.run_coroutine_threadsafe(context.bot.send_photo(chat_id=chat_id, photo=image_bytes, caption=caption, parse_mode='HTML'), loop)
+
+            def _forward_screenshot(name: str, image_bytes: bytes):
+                asyncio.run_coroutine_threadsafe(context.bot.send_photo(chat_id=chat_id, photo=image_bytes, caption=f"Error Screenshot: {name}"), loop)
+
+            def _solve_sync(prompt: str, timeout: float) -> str:
+                future = asyncio.run_coroutine_threadsafe(ask_user_value(user_id, chat_id, prompt, timeout, context), loop)
+                try:
+                    return future.result()
+                except Exception:
+                    return ""
+
+            worker.log_signal.connect(_forward_log)
+            worker.progress_update_signal.connect(_forward_progress)
+            worker.captcha_image_signal.connect(_forward_captcha)
+            worker.error_screenshot_signal.connect(_forward_screenshot)
+
+            worker.captcha_solver = lambda p: _solve_sync(p, 300.0)
+            worker.code_solver = lambda p: _solve_sync(p, 600.0)
+
+            # For confirmation, we'll use a simple text response for now to keep it thread-safe and easy
+            worker.confirmation_callback = lambda: _solve_sync("🛑 <b>Action Required:</b> Did you receive the password reset link? (Reply 'yes' or 'no')", 600.0).lower() == 'yes'
+
+            worker.run_for_discord(alt_email=recovery_email)
+            worker.close_browser()
+
+            asyncio.run_coroutine_threadsafe(context.bot.send_message(chat_id=chat_id, text=f"<b>{Emojis.SUCCESS} Recovery Complete</b>\n\nThe process has finished. Check your email.", parse_mode='HTML'), loop)
+        except Exception as e:
+            asyncio.run_coroutine_threadsafe(context.bot.send_message(chat_id=chat_id, text=f"<b>{Emojis.ERROR} Recovery Failed</b>\n\nError: <code>{e}</code>", parse_mode='HTML'), loop)
+        finally:
+            ACTIVE_JOBS.discard(user_id)
+
+    threading.Thread(target=_worker_thread, daemon=True).start()
+
+    return ConversationHandler.END
+
+async def ask_user_value(user_id, chat_id, prompt, timeout, context):
+    await context.bot.send_message(chat_id=chat_id, text=f"<b>{Emojis.QUESTION} Input Required</b>\n\n{prompt}", parse_mode='HTML')
+    future = asyncio.get_running_loop().create_future()
+    interactive_futures[user_id] = future
+    try:
+        return await asyncio.wait_for(future, timeout=timeout)
+    except asyncio.TimeoutError:
+        return ""
+    finally:
+        interactive_futures.pop(user_id, None)
+
+async def handle_solve_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id in interactive_futures:
+        interactive_futures[user_id].set_result(update.message.text)
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    ACTIVE_JOBS.discard(user_id)
+    interactive_futures.pop(user_id, None)
+    await update.message.reply_text("Process cancelled.")
+    return ConversationHandler.END
+
+
+async def post_init(application: Application):
+    print(f"Telegram Bot started and ready.")
 
 if __name__ == "__main__":
-    print(f"Starting bot with token: {'*' * 10 + token[-5:] if token else 'No token'}")
-    while True:
-        try:
-            bot.run(token)
-        except KeyboardInterrupt:
-            print("Bot stopped by user.")
-            break
-        except Exception as e:
-            print(f"Bot crashed (Network/System Error): {e}")
-            print("Restarting in 10 seconds...")
-            time.sleep(10)
+    if not token:
+        print("CRITICAL: No bot token found. Exiting.")
+        sys.exit(1)
+
+    application = ApplicationBuilder().token(token).post_init(post_init).build()
+
+    conv_handler = ConversationHandler(
+        entry_points=[CommandHandler("change", change_cmd)],
+        states={
+            WAITING_FOR_COMBO: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_combo)],
+            WAITING_FOR_RECOVERY: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_recovery)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+    )
+
+    application.add_handler(conv_handler)
+    application.add_handler(CommandHandler("help", help_cmd))
+    application.add_handler(CommandHandler("headless", headless_cmd))
+    application.add_handler(CommandHandler("mobile", mobile_cmd))
+    application.add_handler(CommandHandler("pass", pass_cmd))
+    application.add_handler(CommandHandler("addproxy", add_proxy_cmd))
+    application.add_handler(CommandHandler("addemail", add_email_cmd))
+    application.add_handler(CommandHandler("listconfig", list_config_cmd))
+    application.add_handler(CommandHandler("removeproxy", remove_proxy_cmd))
+    application.add_handler(CommandHandler("removeemail", remove_email_cmd))
+    application.add_handler(CommandHandler("stats", stats_cmd))
+    application.add_handler(CommandHandler("sysinfo", sysinfo_cmd))
+    application.add_handler(CommandHandler("testemojis", test_emojis_cmd))
+    
+    # Global handler for solving messages (non-commands)
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_solve_message))
+
+    print("Running Telegram bot...")
+    application.run_polling()
