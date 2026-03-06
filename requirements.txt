@@ -1,0 +1,6 @@
+python-telegram-bot==21.10
+python-dotenv==1.0.1
+selenium==4.29.0
+selenium-stealth==1.0.6
+webdriver-manager==4.0.2
+cryptography
